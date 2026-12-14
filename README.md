@@ -246,6 +246,118 @@ if (!userId.equals(addressBook.getUserId())) {
 
 ---
 
+### 五、支付回调加固（四处）
+
+模拟支付原本只有「前端查一下、后端改个状态」，没有任何回调侧的防护。补了四处，每一处都对应一种真实会出的事故。
+
+#### 1. 状态机幂等：用条件更新代替「先查后改」
+
+**原代码**：
+
+```java
+public void paySuccess(String outTradeNo) {
+    Orders ordersDB = orderMapper.getByNumber(outTradeNo);
+    Orders orders = Orders.builder()
+            .id(ordersDB.getId())
+            .status(Orders.TO_BE_CONFIRMED)
+            .payStatus(Orders.PAID)
+            .build();
+    orderMapper.update(orders);   // 无条件更新
+}
+```
+
+**问题**：重复回调会重复执行。两个回调并发进来，都查到「待付款」，都判定可以更新，都执行 → 重复发货、重复加积分。这是典型的 check-then-act 竞态。
+
+**修复**：把状态条件写进 WHERE，只看影响行数。
+
+```xml
+<update id="paySuccessIfPending">
+    update orders
+    set status = #{paidStatus}, pay_status = #{paidPayStatus}, checkout_time = #{checkoutTime}
+    where id = #{id} and status = #{pendingStatus}
+</update>
+```
+
+```java
+int rows = orderMapper.paySuccessIfPending(
+        ordersDB.getId(), Orders.PENDING_PAYMENT, Orders.TO_BE_CONFIRMED, Orders.PAID, LocalDateTime.now());
+if (rows == 0) {
+    return false;   // 已处理过，不重复发货
+}
+```
+
+InnoDB 会对这一行加行锁，两个并发只有一个能改成功。**数据库的行锁就是分布式锁**，不需要额外引入 Redis。
+
+方法返回值从 `void` 改成 `boolean`，调用方据此决定是否继续做副作用。`PaymentServiceImpl` 里原来的 `try/catch` 兜底也随之删掉（原来是靠捕获异常来"假装幂等"）。
+
+#### 2. 回调验签：不通过直接 401
+
+**问题**：没有回调入口，等于任何人都能构造一个 POST 把订单改成已支付。
+
+**修复**：新增 `POST /user/payment/notify`，模拟微信回调的接入层。
+
+```
+请求头：X-Pay-Signature / X-Pay-Timestamp / X-Pay-Nonce
+签名串：timestamp + "\n" + nonce + "\n" + body
+算法：  HMAC-SHA256(secret, 签名串) → Base64
+```
+
+验签失败直接 `401`，**业务代码一行都不进**。此外做了两件事：
+
+- **时间戳容差 5 分钟**，超出窗口视为重放攻击
+- **常量时间比较**（`MessageDigest.isEqual`），避免通过响应耗时逐字符猜测签名
+
+真实微信用的是「平台证书 + SHA256withRSA」，本项目没有商户号，用 HMAC 做同构实现，验签位置、失败处理、拒收逻辑是一致的。
+
+该路径已在 `WebMvcConfiguration` 中放行，因为回调由第三方发起，不带用户登录态。
+
+#### 3. 主动查单补偿：回调会丢，不能只靠对方重试
+
+**问题**：回调可能丢（网络、服务重启、对方重试次数用尽），订单永远停在「待付款」。
+
+**修复**：`PaymentCompensationTask` 每 60 秒扫一次「待付款且超过 10 分钟」的订单，调网关查询接口补状态。
+
+```java
+@Scheduled(initialDelay = 30_000, fixedDelay = 60_000)
+public void compensateTimeoutOrders() {
+    List<Orders> candidates = orderMapper.listTimeoutUnpaid(
+            Orders.PENDING_PAYMENT, LocalDateTime.now().minusMinutes(10), 20);
+    ...
+}
+```
+
+两个关键约束：
+
+- **只处理「已发起支付、流水停在支付中」的单**。用户压根没点支付的，不去打扰网关，否则会把「没付钱」的单误判成已支付。
+- 补单走的是同一段 `paySuccess`，幂等由条件更新保证，不需要为补偿另写一套逻辑。
+
+#### 4. 异常单：对不上的结果落库，别让它静默消失
+
+**问题**：金额不符、订单不存在、状态冲突这些情况，如果只打日志，线上出事时查不到。
+
+**修复**：新增 `pay_exception` 表，异常统一入库，保留原始回调报文。
+
+| 异常类型 | 触发条件 |
+|---|---|
+| `ORDER_NOT_FOUND` | 回调的订单号本地不存在 |
+| `AMOUNT_MISMATCH` | 回调金额 ≠ 订单金额 |
+| `STATUS_CONFLICT` | 订单状态无法流转 |
+| `GATEWAY_ERROR` | 网关调用异常 |
+
+金额校验是这里最要紧的一条：不校验金额，1 分钱的回调就能把一万块的订单标成已支付。
+
+#### 验证方式
+
+项目启动后，拿一个处于「待付款」状态的订单号：
+
+```powershell
+.\docs\pay-notify-test.ps1 -OrderNumber <待付款订单号> -Amount 20.00
+```
+
+脚本会打三次同一个接口：篡改签名（期望 401）→ 正确签名（期望 `code=1`）→ 原样重放（验证幂等，日志里「是否首次处理」第二次应为 `false`）。
+
+---
+
 ## 部署
 
 **环境**：阿里云 ECS，Ubuntu 22.04，2 核 2G，3M 带宽
@@ -304,8 +416,9 @@ if (!userId.equals(addressBook.getUserId())) {
 # 1. 建库并导入数据（sky.sql 自带 CREATE DATABASE）
 mysql -u root -p < db/sky.sql
 
-# 2. 导入支付记录表
-mysql -u root -p sky_take_out < sql/payment_record.sql
+# 2. 导入支付记录表与异常单表
+mysql -u root -p sky_take_out < db/payment_record.sql
+mysql -u root -p sky_take_out < db/pay_exception.sql
 
 # 3. 初始化管理员密码（原始 SQL 是明文，代码用 MD5 校验）
 mysql -u root -p -e "USE sky_take_out; UPDATE employee SET password='e10adc3949ba59abbe56e057f20f883e' WHERE username='admin';"
@@ -336,10 +449,13 @@ sky-take-out
 │   ├── mapper/         数据访问层
 │   ├── interceptor/    JWT 拦截器（管理端 / 用户端各一个）
 │   ├── gateway/        支付网关抽象 + 模拟实现
+│   ├── task/           定时任务（支付超时主动查单）
 │   └── config/         配置类
-├── db/sky.sql          数据库初始化脚本（课程原始 UTF-8 版本）
-└── sql/
-    └── payment_record.sql  支付流水表
+├── db/
+│   ├── sky.sql                  数据库初始化脚本（课程原始 UTF-8 版本）
+│   ├── payment_record.sql       支付流水表
+│   └── pay_exception.sql        支付异常单表
+└── docs/               接口文档截图与压测报告
 ```
 
 ---
@@ -350,6 +466,7 @@ sky-take-out
 
 - 缓存三项问题修复（空值穿透、TTL 随机化、`keys` → `scan`）
 - 支付接口订单归属校验
+- 支付回调加固（幂等条件更新、HMAC 验签、定时补偿、异常单落库）
 - 下单金额服务端校验、地址簿归属校验
 - JMeter 压测与数据对比
 - 云服务器部署与问题排查

@@ -33,10 +33,12 @@ public interface OrderService {
 
     /**
      * 支付成功，修改订单状态
+     * 用「带状态条件的更新」做幂等，可被重复回调 / 主动查单反复调用
      *
-     * @param outTradeNo
+     * @param outTradeNo 商户订单号
+     * @return true 表示本次是第一次处理；false 表示订单不存在或已经处理过
      */
-    void paySuccess(String outTradeNo);
+    boolean paySuccess(String outTradeNo);
 
     /**
      * 查询历史订单

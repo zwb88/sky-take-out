@@ -28,6 +28,17 @@
         </set>
         where id = #{id}
     </update>
+
+    <!-- 支付成功：带状态条件，靠影响行数做幂等。0 行 = 已处理过 -->
+    <update id="paySuccessIfPending">
+        update orders
+        set status        = #{paidStatus},
+            pay_status    = #{paidPayStatus},
+            checkout_time = #{checkoutTime}
+        where id = #{id}
+          and status = #{pendingStatus}
+    </update>
+
     <select id="pageQuery" resultType="com.sky.entity.Orders">
         select * from orders
         <where>

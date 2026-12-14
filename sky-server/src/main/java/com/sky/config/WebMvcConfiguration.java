@@ -46,7 +46,8 @@ public class WebMvcConfiguration extends WebMvcConfigurationSupport {
 
         registry.addInterceptor(jwtTokenUserInterceptor)
                 .addPathPatterns("/user/**")
-                .excludePathPatterns("/user/user/login", "/user/shop/status");
+                // 支付回调由第三方发起，不带用户登录态，必须放行
+                .excludePathPatterns("/user/user/login", "/user/shop/status", "/user/payment/notify");
     }
 
     /**

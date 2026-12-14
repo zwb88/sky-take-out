@@ -197,22 +197,37 @@ public class OrderServiceImpl implements OrderService {
     /**
      * 支付成功，修改订单状态
      *
-     * @param outTradeNo
+     * 幂等实现：不再「先查状态再判断」，而是把状态条件写进 WHERE，
+     * 只看 UPDATE 影响了多少行。0 行说明这一单已经被处理过，
+     * 直接返回 false，调用方不需要再发货 / 加积分。
+     *
+     * @return true 第一次处理；false 订单不存在或已处理过
      */
-    public void paySuccess(String outTradeNo) {
+    public boolean paySuccess(String outTradeNo) {
 
-        // 根据订单号查询订单
+        // 根据订单号查询订单（这里只为拿 id，判断幂等不依赖查出来的状态）
         Orders ordersDB = orderMapper.getByNumber(outTradeNo);
+        if (ordersDB == null) {
+            log.warn("支付成功的订单不存在: outTradeNo={}", outTradeNo);
+            return false;
+        }
 
-        // 根据订单id更新订单的状态、支付方式、支付状态、结账时间
-        Orders orders = Orders.builder()
-                .id(ordersDB.getId())
-                .status(Orders.TO_BE_CONFIRMED)
-                .payStatus(Orders.PAID)
-                .checkoutTime(LocalDateTime.now())
-                .build();
+        int rows = orderMapper.paySuccessIfPending(
+                ordersDB.getId(),
+                Orders.PENDING_PAYMENT,   // WHERE status = 待付款
+                Orders.TO_BE_CONFIRMED,   // SET status = 待接单
+                Orders.PAID,              // SET pay_status = 已支付
+                LocalDateTime.now()
+        );
 
-        orderMapper.update(orders);
+        if (rows == 0) {
+            // 影响行数为 0：这一单已经不是「待付款」了，说明之前处理过
+            log.info("订单已处理过，幂等返回: outTradeNo={}", outTradeNo);
+            return false;
+        }
+
+        log.info("订单支付成功: outTradeNo={}", outTradeNo);
+        return true;
     }
 
     /**

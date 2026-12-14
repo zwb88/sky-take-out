@@ -56,3 +56,8 @@ sky:
   wechat:
     appid: ${sky.wechat.appid}
     secret: ${sky.wechat.secret}
+
+# 模拟支付回调的验签密钥（真实微信使用平台证书，这里用 HMAC 同构实现）
+pay:
+  notify:
+    secret: sky-take-out-notify-2026

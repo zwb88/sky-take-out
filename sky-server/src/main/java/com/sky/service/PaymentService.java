@@ -1,6 +1,7 @@
 package com.sky.service;
 
 import com.sky.dto.MockPaymentDTO;
+import com.sky.dto.PayNotifyDTO;
 import com.sky.vo.PaymentResultVO;
 
 import java.math.BigDecimal;
@@ -51,4 +52,13 @@ public interface PaymentService {
      * @return 退款结果
      */
     PaymentResultVO refund(String orderNumber, BigDecimal refundAmount);
+
+    /**
+     * 处理支付结果回调（模拟）
+     * 验签已由 Controller 完成，这里只负责：金额校验 → 幂等改单 → 异常落库
+     *
+     * @param dto     回调业务字段
+     * @param rawBody 原始请求体，异常时原样落库便于复现
+     */
+    void handleNotify(PayNotifyDTO dto, String rawBody);
 }

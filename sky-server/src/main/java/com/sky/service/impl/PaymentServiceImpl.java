@@ -4,6 +4,7 @@ import com.sky.constant.MessageConstant;
 import com.sky.constant.PaymentConstant;
 import com.sky.context.BaseContext;
 import com.sky.dto.MockPaymentDTO;
+import com.sky.dto.PayNotifyDTO;
 import com.sky.entity.Orders;
 import com.sky.entity.PaymentRecord;
 import com.sky.exception.OrderBusinessException;
@@ -11,6 +12,7 @@ import com.sky.exception.PaymentBusinessException;
 import com.sky.gateway.PaymentGateway;
 import com.sky.mapper.OrderMapper;
 import com.sky.mapper.PaymentRecordMapper;
+import com.sky.service.PayExceptionService;
 import com.sky.service.PaymentService;
 import com.sky.service.OrderService;
 import com.sky.vo.PaymentResultVO;
@@ -31,6 +33,9 @@ public class PaymentServiceImpl implements PaymentService {
 
     @Autowired
     private PaymentRecordMapper paymentRecordMapper;
+
+    @Autowired
+    private PayExceptionService payExceptionService;
 
     @Autowired
     private OrderMapper orderMapper;
@@ -287,6 +292,73 @@ public class PaymentServiceImpl implements PaymentService {
         }
     }
 
+    @Override
+    @Transactional
+    public void handleNotify(PayNotifyDTO dto, String rawBody) {
+        log.info("[Payment] 收到支付回调: orderNumber={}, status={}, amount={}",
+                dto.getOrderNumber(), dto.getStatus(), dto.getAmount());
+
+        Orders order = orderMapper.getByNumber(dto.getOrderNumber());
+        if (order == null) {
+            try {
+                payExceptionService.record(dto, rawBody, "ORDER_NOT_FOUND", "回调的订单在本地不存在");
+            } catch (Exception ex) {
+                log.error("[Payment] 异常单落库失败（原异常仍需处理）: type={}, orderNo={}", "ORDER_NOT_FOUND", dto.getOrderNumber(), ex);
+            }
+            return;
+        }
+
+        // 金额校验：回调金额必须和订单金额一致，防「1 分钱支付」
+        if (dto.getAmount() == null || dto.getAmount().compareTo(order.getAmount()) != 0) {
+            try {
+                payExceptionService.record(dto, rawBody, "AMOUNT_MISMATCH",
+                        "回调金额=" + dto.getAmount() + "，订单金额=" + order.getAmount());
+            } catch (Exception ex) {
+                log.error("[Payment] 异常单落库失败（原异常仍需处理）: type={}, orderNo={}", "AMOUNT_MISMATCH", dto.getOrderNumber(), ex);
+            }
+            return;
+        }
+
+        if (!"success".equals(dto.getStatus())) {
+            log.info("[Payment] 回调为非成功状态，不改单: status={}", dto.getStatus());
+            return;
+        }
+
+        // 幂等：paySuccess 内部用条件更新，重复回调不会重复发货
+        boolean firstTime = orderService.paySuccess(dto.getOrderNumber());
+
+        if (!firstTime) {
+            // 影响行数 0 有两种可能：重复回调，或者订单已不在待付款状态
+            Orders latest = orderMapper.getByNumber(dto.getOrderNumber());
+            if (latest != null && Orders.CANCELLED.equals(latest.getStatus())) {
+                // 钱收了、单没了：必须留下痕迹并触发退款
+                try {
+                    payExceptionService.record(dto, rawBody, "STATUS_CONFLICT",
+                            "订单已取消但收到支付成功，需人工退款 transactionId=" + dto.getTransactionId());
+                } catch (Exception ex) {
+                    log.error("[Payment] 异常单落库失败（原异常仍需处理）: type={}, orderNo={}", "STATUS_CONFLICT", dto.getOrderNumber(), ex);
+                }
+                // 进阶：这里直接调 paymentService.refund() 自动退款，退不了再落异常单
+            }
+            // 其余情况（已是待接单/已完成）= 真重复回调，正常幂等返回
+            return;
+        }
+
+        // 同步支付流水（重复回调时幂等跳过）
+        PaymentRecord record = paymentRecordMapper.getByOutTradeNo(dto.getOrderNumber());
+        if (record != null && !Integer.valueOf(PaymentConstant.PAYMENT_SUCCESS).equals(record.getPayStatus())) {
+            record.setPayStatus(PaymentConstant.PAYMENT_SUCCESS);
+            if (dto.getTransactionId() != null) {
+                record.setTransactionId(dto.getTransactionId());
+            }
+            record.setFailReason(null);
+            record.setFinishTime(LocalDateTime.now());
+            paymentRecordMapper.update(record);
+        }
+
+        log.info("[Payment] 回调处理完成: orderNumber={}, 是否首次处理={}", dto.getOrderNumber(), firstTime);
+    }
+
     // --------- 私有工具方法 ---------
 
     /**
@@ -324,15 +396,11 @@ public class PaymentServiceImpl implements PaymentService {
 
     /**
      * 触发订单支付成功状态变更（复用 OrderService#paySuccess）
+     * paySuccess 内部用条件更新做了幂等，这里不再需要 try/catch 兜底
      */
     private void triggerOrderPaid(String outTradeNo) {
-        try {
-            orderService.paySuccess(outTradeNo);
-            log.info("[Payment] 已通知订单支付成功: outTradeNo={}", outTradeNo);
-        } catch (Exception e) {
-            // 订单可能已是已支付状态，幂等处理
-            log.warn("[Payment] 订单状态更新异常（可能已处理过）: outTradeNo={}, msg={}", outTradeNo, e.getMessage());
-        }
+        boolean firstTime = orderService.paySuccess(outTradeNo);
+        log.info("[Payment] 通知订单支付成功: outTradeNo={}, 是否首次处理={}", outTradeNo, firstTime);
     }
 
     /**
